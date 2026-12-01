@@ -1,0 +1,544 @@
+import 'dart:io';
+import 'dart:math';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:photo_manager/photo_manager.dart';
+import 'package:photo_manager_image_provider/photo_manager_image_provider.dart';
+import 'package:audioplayers/audioplayers.dart';
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const ShiguangSwipeApp());
+}
+
+class ShiguangSwipeApp extends StatelessWidget {
+  const ShiguangSwipeApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: '拾光滑滑',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF2563EB)),
+        useMaterial3: true,
+        scaffoldBackgroundColor: const Color(0xFFF8FAFC),
+      ),
+      home: const HomeShell(),
+    );
+  }
+}
+
+class SwipeRecord {
+  final String action; // 'left' | 'right' | 'up' | 'down'
+  final AssetEntity asset;
+  SwipeRecord(this.action, this.asset);
+}
+
+class HomeShell extends StatefulWidget {
+  const HomeShell({super.key});
+
+  @override
+  State<HomeShell> createState() => _HomeShellState();
+}
+
+class _HomeShellState extends State<HomeShell> {
+  final AudioPlayer _tearPlayer = AudioPlayer();
+  final AudioPlayer _keepPlayer = AudioPlayer();
+
+  int _tabIndex = 0;
+  bool _loading = true;
+  bool _permissionDenied = false;
+  bool _soundEnabled = true;
+
+  List<AssetEntity> _deck = [];
+  final List<AssetEntity> _stagingTrash = [];
+  final List<AssetEntity> _favorites = [];
+  final List<SwipeRecord> _history = [];
+  List<AssetPathEntity> _albums = [];
+
+  Offset _dragOffset = Offset.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadGallery();
+  }
+
+  @override
+  void dispose() {
+    _tearPlayer.dispose();
+    _keepPlayer.dispose();
+    super.dispose();
+  }
+
+  Future<void> _playSound(String type) async {
+    if (!_soundEnabled) return;
+    try {
+      if (type == 'tear') {
+        await _tearPlayer.stop();
+        await _tearPlayer.play(AssetSource('sounds/paper_tear.mp3'));
+      } else if (type == 'keep') {
+        await _keepPlayer.stop();
+        await _keepPlayer.play(AssetSource('sounds/keep_chime.mp3'));
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _loadGallery() async {
+    setState(() {
+      _loading = true;
+      _permissionDenied = false;
+    });
+
+    final PermissionState ps = await PhotoManager.requestPermissionExtend();
+    if (!ps.hasAccess) {
+      setState(() {
+        _loading = false;
+        _permissionDenied = true;
+      });
+      return;
+    }
+
+    final List<AssetPathEntity> paths = await PhotoManager.getAssetPathList(
+      type: RequestType.image,
+      hasAll: true,
+    );
+
+    if (paths.isEmpty) {
+      setState(() {
+        _loading = false;
+        _deck = [];
+      });
+      return;
+    }
+
+    final AssetPathEntity allPhotos = paths.first;
+    final int total = await allPhotos.assetCountAsync;
+    // 分页抽样读取（避免万张相册一次性吃满内存）
+    final int batchSize = min(total, 200);
+    final List<AssetEntity> fetched = await allPhotos.getAssetListRange(
+      start: 0,
+      end: batchSize,
+    );
+
+    fetched.shuffle(Random());
+    setState(() {
+      _albums = paths.where((p) => !p.isAll).toList();
+      _deck = fetched;
+      _loading = false;
+    });
+  }
+
+  void _handleSwipe(String direction) async {
+    if (_deck.isEmpty) return;
+    final AssetEntity current = _deck.first;
+
+    if (direction == 'up') {
+      _showAlbumPicker(current);
+      return;
+    }
+
+    HapticFeedback.lightImpact();
+    setState(() {
+      _deck.removeAt(0);
+      _dragOffset = Offset.zero;
+    });
+
+    if (direction == 'left') {
+      _playSound('tear');
+      setState(() {
+        _stagingTrash.insert(0, current);
+        _history.add(SwipeRecord('left', current));
+      });
+      _showSnack('已移入待删暂存区（可随时找回）');
+    } else if (direction == 'right') {
+      _playSound('keep');
+      setState(() {
+        _history.add(SwipeRecord('right', current));
+      });
+    } else if (direction == 'down') {
+      _playSound('keep');
+      setState(() {
+        if (!_favorites.any((e) => e.id == current.id)) {
+          _favorites.insert(0, current);
+        }
+        _history.add(SwipeRecord('down', current));
+      });
+      if (Platform.isIOS) {
+        await PhotoManager.editor.darwin.favoriteAsset(entity: current, favorite: true);
+      }
+      _showSnack('已加入收藏回忆');
+    }
+  }
+
+  void _undoLast() {
+    if (_history.isEmpty) return;
+    final SwipeRecord last = _history.removeLast();
+    setState(() {
+      if (last.action == 'left') {
+        _stagingTrash.removeWhere((e) => e.id == last.asset.id);
+      } else if (last.action == 'down') {
+        _favorites.removeWhere((e) => e.id == last.asset.id);
+      }
+      _deck.insert(0, last.asset);
+    });
+    _showSnack('已撤回上一张照片');
+  }
+
+  Future<void> _showAlbumPicker(AssetEntity photo) async {
+    await showModalBottomSheet(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('上滑归入相册分组', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 12),
+                if (_albums.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 16),
+                    child: Text('暂未检测到其他自定义相册文件夹'),
+                  )
+                else
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 280),
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: _albums.length,
+                      itemBuilder: (_, i) {
+                        final album = _albums[i];
+                        return ListTile(
+                          leading: const Icon(Icons.folder_outlined, color: Color(0xFF4F46E5)),
+                          title: Text(album.name),
+                          onTap: () async {
+                            Navigator.pop(ctx);
+                            if (Platform.isAndroid) {
+                              await PhotoManager.editor.android.moveAssetToAnother(
+                                entity: photo,
+                                target: album,
+                              );
+                            }
+                            _playSound('keep');
+                            setState(() {
+                              _deck.removeWhere((e) => e.id == photo.id);
+                              _dragOffset = Offset.zero;
+                            });
+                            _showSnack('已归入「${album.name}」');
+                          },
+                        );
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _commitBatchTrash() async {
+    if (_stagingTrash.isEmpty) return;
+    final List<AssetEntity> batch = List<AssetEntity>.from(_stagingTrash);
+    try {
+      if (Platform.isAndroid) {
+        // Android 11+ (小米澎湃OS) 批量移入系统回收站（保留 30 天，仅弹 1 次确认窗）
+        await PhotoManager.editor.android.moveToTrash(batch);
+      } else {
+        await PhotoManager.editor.deleteWithIds(batch.map((e) => e.id).toList());
+      }
+      _playSound('tear');
+      setState(() {
+        _stagingTrash.clear();
+      });
+      _showSnack('已批量移入系统回收站（30 天内可在系统相册找回）');
+    } catch (e) {
+      _showSnack('已取消系统删除或权限不足');
+    }
+  }
+
+  void _showSnack(String msg) {
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(msg),
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(milliseconds: 1600),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('拾光滑滑', style: TextStyle(fontWeight: FontWeight.bold)),
+        centerTitle: false,
+        actions: [
+          IconButton(
+            tooltip: _soundEnabled ? '静音' : '开启音效',
+            icon: Icon(_soundEnabled ? Icons.volume_up_rounded : Icons.volume_off_rounded),
+            onPressed: () => setState(() => _soundEnabled = !_soundEnabled),
+          ),
+          IconButton(
+            tooltip: '重新洗牌',
+            icon: const Icon(Icons.shuffle_rounded),
+            onPressed: _loadGallery,
+          ),
+        ],
+      ),
+      body: _tabIndex == 0
+          ? _buildSwipeView()
+          : _tabIndex == 1
+              ? _buildStagingTrashView()
+              : _buildFavoritesView(),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tabIndex,
+        onDestinationSelected: (i) => setState(() => _tabIndex = i),
+        destinations: [
+          const NavigationDestination(icon: Icon(Icons.layers_outlined), label: '盲盒'),
+          NavigationDestination(
+            icon: Badge(
+              isLabelVisible: _stagingTrash.isNotEmpty,
+              label: Text('${_stagingTrash.length}'),
+              child: const Icon(Icons.delete_outline),
+            ),
+            label: '待删',
+          ),
+          const NavigationDestination(icon: Icon(Icons.favorite_outline), label: '收藏'),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSwipeView() {
+    if (_loading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_permissionDenied) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('需要相册权限才能开启盲盒整理', style: TextStyle(fontSize: 16)),
+            const SizedBox(height: 16),
+            FilledButton(
+              onPressed: () async {
+                await PhotoManager.openSetting();
+              },
+              child: const Text('去系统设置开启相册权限'),
+            ),
+            TextButton(onPressed: _loadGallery, child: const Text('已开启，刷新相册')),
+          ],
+        ),
+      );
+    }
+    if (_deck.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.auto_awesome, size: 52, color: Color(0xFF2563EB)),
+            const SizedBox(height: 12),
+            const Text('这一组照片滑完啦！', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 16),
+            FilledButton(onPressed: _loadGallery, child: const Text('再抽一批照片')),
+          ],
+        ),
+      );
+    }
+
+    final AssetEntity top = _deck.first;
+    final double rot = _dragOffset.dx * 0.0008;
+
+    return Column(
+      children: [
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            child: GestureDetector(
+              onPanUpdate: (d) => setState(() => _dragOffset += d.delta),
+              onPanEnd: (_) {
+                if (_dragOffset.dx < -95) {
+                  _handleSwipe('left');
+                } else if (_dragOffset.dx > 95) {
+                  _handleSwipe('right');
+                } else if (_dragOffset.dy < -95) {
+                  _handleSwipe('up');
+                } else if (_dragOffset.dy > 95) {
+                  _handleSwipe('down');
+                } else {
+                  setState(() => _dragOffset = Offset.zero);
+                }
+              },
+              child: Transform.translate(
+                offset: _dragOffset,
+                child: Transform.rotate(
+                  angle: rot,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(28),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Container(color: const Color(0xFF1E293B)),
+                        AssetEntityImage(
+                          top,
+                          isOriginal: false,
+                          thumbnailSize: const ThumbnailSize.square(1200),
+                          fit: BoxFit.cover,
+                        ),
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          child: Container(
+                            padding: const EdgeInsets.all(20),
+                            decoration: const BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [Colors.transparent, Colors.black87],
+                              ),
+                            ),
+                            child: Text(
+                              '${top.createDateTime.year}-${top.createDateTime.month.toString().padLeft(2, '0')}-${top.createDateTime.day.toString().padLeft(2, '0')}  ·  ${top.width}×${top.height}',
+                              style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              IconButton.outlined(onPressed: _history.isEmpty ? null : _undoLast, icon: const Icon(Icons.undo)),
+              IconButton.filledTonal(
+                style: IconButton.styleFrom(backgroundColor: const Color(0xFFFFE4E6), foregroundColor: const Color(0xFFE11D48)),
+                onPressed: () => _handleSwipe('left'),
+                icon: const Icon(Icons.delete_outline, size: 28),
+              ),
+              IconButton.filledTonal(
+                onPressed: () => _handleSwipe('up'),
+                icon: const Icon(Icons.create_new_folder_outlined),
+              ),
+              IconButton.filledTonal(
+                style: IconButton.styleFrom(backgroundColor: const Color(0xFFFEF3C7), foregroundColor: const Color(0xFFD97706)),
+                onPressed: () => _handleSwipe('down'),
+                icon: const Icon(Icons.favorite_outline),
+              ),
+              IconButton.filledTonal(
+                style: IconButton.styleFrom(backgroundColor: const Color(0xFFDBEAFE), foregroundColor: const Color(0xFF2563EB)),
+                onPressed: () => _handleSwipe('right'),
+                icon: const Icon(Icons.check_rounded, size: 28),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildStagingTrashView() {
+    if (_stagingTrash.isEmpty) {
+      return const Center(child: Text('待删暂存区为空，左滑照片后会先暂存在这里'));
+    }
+    return Column(
+      children: [
+        Expanded(
+          child: GridView.builder(
+            padding: const EdgeInsets.all(12),
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 3,
+              crossAxisSpacing: 8,
+              mainAxisSpacing: 8,
+            ),
+            itemCount: _stagingTrash.length,
+            itemBuilder: (_, i) {
+              final item = _stagingTrash[i];
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: AssetEntityImage(item, isOriginal: false, fit: BoxFit.cover),
+                  ),
+                  Positioned(
+                    right: 4,
+                    bottom: 4,
+                    child: GestureDetector(
+                      onTap: () {
+                        setState(() {
+                          _stagingTrash.removeAt(i);
+                          _deck.insert(0, item);
+                        });
+                        _showSnack('已从待删暂存区找回');
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                        decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(6)),
+                        child: const Text('找回', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+        SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: SizedBox(
+              width: double.infinity,
+              height: 50,
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(backgroundColor: const Color(0xFFE11D48)),
+                onPressed: _commitBatchTrash,
+                icon: const Icon(Icons.delete_sweep_rounded),
+                label: Text('一键移入小米系统回收站（${_stagingTrash.length} 张）'),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildFavoritesView() {
+    if (_favorites.isEmpty) {
+      return const Center(child: Text('还没有收藏的照片，在盲盒页下滑即可收藏'));
+    }
+    return GridView.builder(
+      padding: const EdgeInsets.all(12),
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 2,
+        crossAxisSpacing: 10,
+        mainAxisSpacing: 10,
+      ),
+      itemCount: _favorites.length,
+      itemBuilder: (_, i) {
+        final item = _favorites[i];
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(16),
+          child: AssetEntityImage(item, isOriginal: false, fit: BoxFit.cover),
+        );
+      },
+    );
+  }
+}
