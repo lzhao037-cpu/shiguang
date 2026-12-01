@@ -23,16 +23,11 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Build release APK for Xiaomi
+      - name: Unzip & Build release APK for Xiaomi
         run: |
-          if [ ! -f pubspec.yaml ]; then
-            SUBDIR=$(find . -maxdepth 3 -name "pubspec.yaml" -exec dirname {} \; | head -n 1)
-            if [ -z "$SUBDIR" ]; then
-              echo "Error: pubspec.yaml not found in repository!"
-              exit 1
-            fi
-            cd "$SUBDIR"
-          fi
+          rm -rf build_src
+          unzip -o shiguang-swipe-xiaomi-flutter.zip -d build_src
+          cd build_src
           flutter create --platforms=android --org com.shiguang --project-name shiguang_swipe .
           cp android_config/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
           flutter pub get
