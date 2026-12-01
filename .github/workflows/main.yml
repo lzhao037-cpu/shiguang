@@ -30,6 +30,8 @@ jobs:
           cd build_src
           flutter create --platforms=android --org com.shiguang --project-name shiguang_swipe .
           cp android_config/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          mkdir -p android/app/src/main/kotlin/com/shiguang/shiguang_swipe
+          cp android_config/MainActivity.kt android/app/src/main/kotlin/com/shiguang/shiguang_swipe/MainActivity.kt
           flutter pub get
           flutter build apk --release
           mkdir -p "${GITHUB_WORKSPACE}/dist_apk"
